@@ -24,10 +24,34 @@ def create_conversation(chat_id: str, **fields: Any) -> dict[str, Any]:
     return _container().create_item(doc)
 
 
+# How many scheduled messages (reminders/reports) stay in the history.
+_HISTORY_REMINDERS = 3
+
+
+def trim_history(newest_first: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """`limit` counts USER turns: reminders and execution results don't use up
+    the window (they used to, leaving George ~7 turns of memory). Only the
+    latest few reminders are kept. Returns oldest first."""
+    kept: list[dict[str, Any]] = []
+    turns = reminders = 0
+    for doc in newest_first:
+        direction = doc.get("direction")
+        if direction == "outbound":
+            if reminders >= _HISTORY_REMINDERS:
+                continue
+            reminders += 1
+        kept.append(doc)
+        if direction == "inbound":
+            turns += 1
+            if turns >= limit:
+                break
+    kept.reverse()
+    return kept
+
+
 def get_recent(chat_id: str, limit: int) -> list[dict[str, Any]]:
-    """Last `limit` turns for this chat, returned oldest-first (ready to feed
-    straight into the Anthropic `messages` array)."""
-    query = f"SELECT TOP {int(limit)} * FROM c WHERE c.chatId = @chatId ORDER BY c.ts DESC"
+    """The history of this chat covering its last `limit` user turns, oldest-first."""
+    query = f"SELECT TOP {int(limit) * 4} * FROM c WHERE c.chatId = @chatId ORDER BY c.ts DESC"
     items = list(
         _container().query_items(
             query=query,
@@ -35,8 +59,41 @@ def get_recent(chat_id: str, limit: int) -> list[dict[str, Any]]:
             partition_key=chat_id,
         )
     )
-    items.reverse()
-    return items
+    return trim_history(items, limit)
+
+
+def recent_photos(chat_id: str, limit: int) -> list[dict[str, Any]]:
+    """[{message_id, file_id}] of the last photos received in this chat, newest first."""
+    rows = _container().query_items(
+        query=(
+            f"SELECT TOP {int(limit)} c.input FROM c WHERE c.chatId = @chatId AND c.input.type = 'photo' "
+            "ORDER BY c.ts DESC"
+        ),
+        parameters=[{"name": "@chatId", "value": chat_id}],
+        partition_key=chat_id,
+    )
+    out = []
+    for row in rows:
+        inp = row.get("input") or {}
+        file_id = (inp.get("image") or {}).get("fileId")
+        if file_id:
+            out.append({"message_id": inp.get("messageId"), "file_id": file_id})
+    return out
+
+
+def last_reminder_text(chat_id: str, reminder_id: str) -> Optional[str]:
+    """What this same scheduled report said last time, so it doesn't repeat it."""
+    rows = list(
+        _container().query_items(
+            query=(
+                "SELECT TOP 1 c.output FROM c WHERE c.chatId = @chatId AND c.direction = 'outbound' "
+                "AND c.trace.reminderId = @rid ORDER BY c.ts DESC"
+            ),
+            parameters=[{"name": "@chatId", "value": chat_id}, {"name": "@rid", "value": reminder_id}],
+            partition_key=chat_id,
+        )
+    )
+    return (rows[0].get("output") or {}).get("text") if rows else None
 
 
 def search_by_date(tenant_id: str, since: str, until: str, limit: int = 300) -> list[dict[str, Any]]:

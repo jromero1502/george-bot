@@ -31,7 +31,9 @@ CONFIRMATION_RE = re.compile(
 
 _MAX_CALLS_LISTED = 15
 _MAX_INPUT_CHARS = 140
-_MAX_ERROR_CHARS = 100
+# Big enough to keep a whole 'must be one of: ...' list: cut at 100 it dropped the
+# last option and George told the user that option didn't exist.
+_MAX_ERROR_CHARS = 400
 
 
 def format_tool_log(tool_calls: Optional[list[dict[str, Any]]], assistant_text: str = "") -> str:

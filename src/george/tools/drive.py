@@ -20,9 +20,11 @@ from typing import Any
 
 import httpx
 
-from george import telegram
+from george import dates, telegram
+from george.repositories import conversations as conversations_repo
 from george.tools import google
 from george.tools.common import ToolContext, ToolError, ToolSpec, require_role, require_tenant
+from george.util import utc_now_iso
 
 _ROLES = ("owner", "admin")
 
@@ -222,6 +224,45 @@ def _gmail_save_email_to_drive(input_: dict[str, Any], ctx: ToolContext) -> str:
     )
 
 
+def resolve_chat_photo(input_: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Which photo of THIS chat the user means: nth_latest=1 is the last one. The
+    file_id always comes from what Telegram delivered to this chat, never from
+    the model."""
+    nth = max(1, int(input_.get("nth_latest") or 1))
+    photos = [dict(ctx.photo)] if ctx.photo else []
+    photos += [
+        p for p in conversations_repo.recent_photos(ctx.chat_id, nth)
+        if not ctx.photo or p["message_id"] != ctx.photo.get("message_id")
+    ]
+    if len(photos) < nth:
+        raise ValueError("No encuentro esa foto en este chat; pide que la envíen de nuevo.")
+    return {"file_id": photos[nth - 1]["file_id"], "message_id": photos[nth - 1]["message_id"]}
+
+
+def _drive_save_chat_photo(input_: dict[str, Any], ctx: ToolContext) -> str:
+    require_role(ctx, _ROLES, "drive_save_chat_photo")
+    tenant_id = require_tenant(ctx)
+    file_id = input_.get("file_id")  # pinned by plan.validate_actions at proposal time
+    if not file_id:
+        raise ToolError("Falta la foto: propón la acción de nuevo.")
+    folder_id = (input_.get("folder_id") or "").strip()
+    if folder_id:
+        _check_folder(tenant_id, folder_id)
+    try:
+        path = telegram.get_file(file_id)
+        content = telegram.download_file(path)
+    except (httpx.HTTPError, RuntimeError) as exc:
+        raise ToolError(f"No pude descargar la foto de Telegram ({type(exc).__name__}).") from None
+    ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ".jpg"
+    mime = mimetypes.guess_type("foto" + ext)[0] or "image/jpeg"
+    today = dates.to_local_iso(utc_now_iso(), (ctx.tenant or {}).get("timezone"))[:10]
+    name = _safe_filename(input_.get("new_name") or f"{today} - foto del chat")
+    if not name.lower().endswith(ext):
+        name += ext
+    created = _upload(tenant_id, name, mime, content, folder_id)
+    return json.dumps({"saved": True, **_file_view(created)}, ensure_ascii=False)
+
+
 # ---------------------------------------------------------------- Drive
 
 
@@ -403,6 +444,26 @@ TOOLS = [
         },
         allowed_roles=_ROLES,
         handler=_gmail_save_email_to_drive,
+    ),
+    ToolSpec(
+        name="drive_save_chat_photo",
+        description=(
+            "Guarda en Google Drive una foto que enviaron a ESTE chat (ej. el comprobante de un pago, como "
+            "evidencia). nth_latest=1 (defecto) es la última foto, 2 la anterior. Devuelve el link para ponerlo "
+            "en el registro o gasto correspondiente."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "nth_latest": {"type": "integer", "description": "1 = la última foto enviada"},
+                "folder_id": {"type": "string", "description": "Carpeta de destino en Drive"},
+                "new_name": {"type": "string", "description": "Nombre del archivo"},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+        allowed_roles=_ROLES,
+        handler=_drive_save_chat_photo,
     ),
     ToolSpec(
         name="drive_search",

@@ -40,6 +40,9 @@ class ToolContext:
     # George which custom record types this business already has without
     # spending a tool call on list_record_types every turn.
     record_types: tuple[dict[str, Any], ...] = ()
+    # The photo attached to THIS message ({"message_id", "file_id"}), if any: it
+    # isn't in `conversations` yet while the turn runs.
+    photo: Optional[dict[str, Any]] = None
 
 
 @dataclass(frozen=True)

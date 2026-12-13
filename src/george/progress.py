@@ -48,6 +48,7 @@ TOOL_STATUS: dict[str, str] = {
     "list_tenants": "🏢 Consultando la plataforma…",
     "get_chat_memberships": "🏢 Consultando la plataforma…",
     "get_default_reminder_templates": "🏢 Consultando la plataforma…",
+    "period_summary": "🧮 Calculando el resumen…",
     "propose_actions": "📝 Armando el plan…",
 }
 

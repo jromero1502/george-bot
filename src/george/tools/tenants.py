@@ -72,7 +72,8 @@ def _create_tenant(input_: dict[str, Any], ctx: ToolContext) -> str:
         set_active=not owner_is_platform_admin,
     )
 
-    for reminder in platform_config_repo.get_default_reminder_templates():
+    seed = input_.get("seed_reminders", True)
+    for reminder in platform_config_repo.get_default_reminder_templates() if seed else []:
         schedule = {**reminder["schedule"], "timezone": timezone}
         next_run_at = scheduling.compute_next_run(schedule)
         reminders_repo.upsert_reminder(
@@ -235,6 +236,10 @@ TOOLS = [
                     "description": "Como se llama en singular lo que gestiona el negocio (ej. 'mascota', 'vehiculo'). Por defecto 'cliente'",
                 },
                 "item_label_plural": {"type": "string", "description": "Plural de item_label_singular"},
+                "seed_reminders": {
+                    "type": "boolean",
+                    "description": "false para crear el negocio sin los recordatorios por defecto (defecto true)",
+                },
             },
             "required": ["name", "business_type", "owner_chat_id"],
             "additionalProperties": False,

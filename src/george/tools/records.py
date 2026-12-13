@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from george import record_schema
+from george import dates, record_schema
 from george.repositories import clients as clients_repo
 from george.repositories import records as records_repo
 from george.tools.common import ToolContext, ToolError, ToolSpec, require_role, require_tenant
@@ -22,6 +22,37 @@ _USE_ROLES = ("owner", "admin", "walker")
 # write tools (owner/admin only, no walker).
 _EDIT_ROLES = ("owner", "admin")
 _SEARCH_LIMIT = 25
+_MAX_SEARCH_LIMIT = 100
+
+
+def _tz(ctx: ToolContext) -> Optional[str]:
+    return (ctx.tenant or {}).get("timezone")
+
+
+def date_bounds(input_: dict[str, Any], ctx: ToolContext) -> dict[str, Optional[str]]:
+    """since/until as the model wrote them (local day, offset, naive...) -> the
+    UTC format occurredAt is stored in, so Cosmos' string comparison is right."""
+    out: dict[str, Optional[str]] = {}
+    for key, end_of_day in (("since", False), ("until", True)):
+        raw = input_.get(key)
+        if not raw:
+            out[key] = None
+            continue
+        try:
+            out[key] = dates.to_utc_iso(raw, _tz(ctx), end_of_day=end_of_day)
+        except ValueError:
+            raise ToolError(f"'{key}' debe ser una fecha ISO-8601 (recibido {raw!r}).") from None
+    return out
+
+
+def _local(occurred_at: Optional[str], ctx: ToolContext) -> Optional[str]:
+    """What the model sees is always local time, never UTC."""
+    if not occurred_at:
+        return occurred_at
+    try:
+        return dates.to_local_iso(occurred_at, _tz(ctx))
+    except ValueError:
+        return occurred_at
 
 
 def _client_name(tenant_id: str, client_id: str) -> str:
@@ -103,7 +134,7 @@ def _log_record(input_: dict[str, Any], ctx: ToolContext) -> str:
 
     try:
         values, amount, group_key, occurred_at, period = record_schema.coerce_values(
-            type_def, input_["values"], input_.get("occurred_at")
+            type_def, input_["values"], input_.get("occurred_at"), _tz(ctx)
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
@@ -123,7 +154,7 @@ def _log_record(input_: dict[str, Any], ctx: ToolContext) -> str:
         notes=input_.get("notes"),
     )
     return json.dumps(
-        {"id": record["id"], "typeKey": record["typeKey"], "values": record["values"], "occurredAt": record["occurredAt"]},
+        {"id": record["id"], "typeKey": record["typeKey"], "values": record["values"], "occurredAt": _local(record["occurredAt"], ctx)},
         ensure_ascii=False,
     )
 
@@ -155,7 +186,7 @@ def _update_record(input_: dict[str, Any], ctx: ToolContext) -> str:
 
     try:
         values, amount, group_key, occurred_at, period = record_schema.coerce_values(
-            type_def, input_["values"], input_.get("occurred_at") or existing.get("occurredAt")
+            type_def, input_["values"], input_.get("occurred_at") or existing.get("occurredAt"), _tz(ctx)
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
@@ -173,7 +204,7 @@ def _update_record(input_: dict[str, Any], ctx: ToolContext) -> str:
         notes=input_.get("notes", existing.get("notes")),
     )
     return json.dumps(
-        {"id": updated["id"], "typeKey": updated["typeKey"], "values": updated["values"], "occurredAt": updated["occurredAt"]},
+        {"id": updated["id"], "typeKey": updated["typeKey"], "values": updated["values"], "occurredAt": _local(updated["occurredAt"], ctx)},
         ensure_ascii=False,
     )
 
@@ -207,22 +238,22 @@ def _search_records(input_: dict[str, Any], ctx: ToolContext) -> str:
         client_id=input_.get("client_id"),
         group_key=input_.get("group_key"),
         period=input_.get("period"),
-        since=input_.get("since"),
-        until=input_.get("until"),
         value_filters=value_filters,
+        **date_bounds(input_, ctx),
     )
-    results = records_repo.search_records(tenant_id, limit=_SEARCH_LIMIT + 1, **query)
-    shown = results[:_SEARCH_LIMIT]
+    limit = max(1, min(int(input_.get("limit") or _SEARCH_LIMIT), _MAX_SEARCH_LIMIT))
+    results = records_repo.search_records(tenant_id, limit=limit + 1, **query)
+    shown = results[:limit]
     # When there are more matches than we list, say how many, so the model
     # never reports len(records) as if it were the real count.
-    total = len(results) if len(results) <= _SEARCH_LIMIT else records_repo.count_records(tenant_id, **query)
+    total = len(results) if len(results) <= limit else records_repo.count_records(tenant_id, **query)
     slim = [
         {
             "id": r["id"],
             "typeKey": r.get("typeKey"),
             "clientId": r.get("clientId"),
             "clientName": r.get("clientName"),
-            "occurredAt": r.get("occurredAt"),
+            "occurredAt": _local(r.get("occurredAt"), ctx),
             "values": r.get("values"),
             "notes": r.get("notes"),
         }
@@ -259,14 +290,13 @@ def _summarize_records(input_: dict[str, Any], ctx: ToolContext) -> str:
         tenant_id,
         type_def["typeKey"],
         type_def["mode"],
-        since=input_.get("since"),
-        until=input_.get("until"),
         client_id=input_.get("client_id"),
         period=input_.get("period"),
         value_filters=value_filters,
         group_by=group_by,
         type_group_field=type_def.get("groupField"),
         bucket_len=bucket_len,
+        **date_bounds(input_, ctx),
     )
     out: dict[str, Any] = {
         "typeKey": type_def["typeKey"],
@@ -429,8 +459,9 @@ TOOLS = [
                 "client_id": {"type": "string"},
                 "group_key": {"type": "string"},
                 "period": {"type": "string", "description": "YYYY-MM de la fecha en que se REGISTRO (sistema), no de una fecha del negocio: para esas usa filters"},
-                "since": {"type": "string", "description": "ISO 8601"},
-                "until": {"type": "string", "description": "ISO 8601"},
+                "limit": {"type": "integer", "description": "Cuantos listar: 25 por defecto, maximo 100"},
+                "since": {"type": "string", "description": "Fecha (dia local) o fecha-hora ISO 8601"},
+                "until": {"type": "string", "description": "Fecha (dia local, incluido entero) o fecha-hora ISO 8601"},
                 "filters": {
                     "type": "array",
                     "description": (
@@ -474,8 +505,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "type_key": {"type": "string"},
-                "since": {"type": "string", "description": "ISO 8601"},
-                "until": {"type": "string", "description": "ISO 8601"},
+                "since": {"type": "string", "description": "Fecha (dia local) o fecha-hora ISO 8601"},
+                "until": {"type": "string", "description": "Fecha (dia local, incluido entero) o fecha-hora ISO 8601"},
                 "group_by": {
                     "type": "string",
                     "description": (

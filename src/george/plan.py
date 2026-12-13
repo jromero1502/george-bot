@@ -11,13 +11,14 @@ que las tools devolvieron, no de lo que el modelo diga.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import Any
 
-from george import record_schema
+from george import business_rules, profile, record_schema
 from george.repositories import records as records_repo
-from george.tools import registry
+from george.tools import drive, registry
 from george.tools.common import ToolContext
 
 # Tools que cambian datos o hablan con servicios externos: solo corren vía plan.
@@ -31,6 +32,7 @@ WRITE_TOOLS = frozenset(
         "create_pqr", "define_record_type", "log_record", "update_record", "delete_record",
         "upsert_reminder", "delete_reminder",
         "create_tenant", "add_chat_to_tenant", "set_default_reminder_templates",
+        "set_business_profile", "drive_save_chat_photo",
     }
 )
 
@@ -45,7 +47,8 @@ IMMEDIATE_TOOLS = frozenset(
         "search_clients", "get_client", "drive_search", "drive_read", "drive_send_file",
         "search_finance", "get_client_balance", "gmail_search", "gmail_read", "calendar_list_events",
         "recall_chat_history", "list_my_businesses", "switch_business", "switch_to_platform_admin",
-        "list_pqrs", "list_record_types", "search_records", "summarize_records", "export_records", "list_reminders",
+        "list_pqrs", "list_record_types", "search_records", "summarize_records", "period_summary",
+        "export_records", "list_reminders",
         "list_tenants", "get_chat_memberships", "get_default_reminder_templates", "get_current_datetime",
     }
 ) | PLAN_TOOLS
@@ -65,11 +68,56 @@ def format_plan_for_prompt(plan: dict[str, Any]) -> str:
     )
 
 
+def parse_actions(raw: Any) -> Any:
+    """El modelo a veces manda la lista (o el input de una acción) como texto JSON.
+    Se interpreta ANTES de cualquier comprobación sobre las acciones."""
+
+    def load(value: Any) -> Any:
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except ValueError:
+                return value
+        return value
+
+    actions = load(raw)
+    if isinstance(actions, list):
+        return [{**a, "input": load(a.get("input"))} if isinstance(a, dict) else a for a in actions]
+    return actions
+
+
+def _simulate_rules(name: str, tool_input: dict[str, Any], texts: dict[str, str]) -> None:
+    """Aplica en memoria una acción de reglas, para rechazar al PROPONER lo que
+    fallaría al ejecutar (cupo lleno, regla larga). `texts` se acumula entre
+    acciones del mismo plan: borrar una libera cupo para la siguiente."""
+    if name == "add_business_rule":
+        text = business_rules.validate_rule(tool_input.get("text", ""))
+        business_rules.check_capacity(texts.values(), text)
+        texts[f"nueva-{len(texts)}"] = text
+        return
+    rule_id = tool_input.get("rule_id", "")
+    if rule_id not in texts:
+        raise ValueError(f"No existe una regla con id '{rule_id}'.")
+    if name == "delete_business_rule":
+        del texts[rule_id]
+        return
+    text = business_rules.validate_rule(tool_input.get("text", ""))
+    business_rules.check_capacity(texts.values(), text, replacing=texts[rule_id])
+    texts[rule_id] = text
+
+
 def _dry_validate(name: str, tool_input: dict[str, Any], ctx: ToolContext) -> None:
     """Valida ya, al proponer, lo que el handler validaría al ejecutar y falla
     seguido (datos del 2026-11: 25% de los log_record fallaban por un valor fuera
     de las opciones del campo). Así el error le llega al modelo antes de que el
     usuario confirme, y puede corregirlo o preguntar. Solo log_record por ahora."""
+    if name == "set_business_profile":
+        profile.apply_entries((ctx.tenant or {}).get("profile") or {}, tool_input.get("entries"))
+        return
+    if name == "drive_save_chat_photo":
+        # Se fija AHORA qué foto es: una foto posterior no puede cambiar el destino.
+        tool_input.update(drive.resolve_chat_photo(tool_input, ctx))
+        return
     if name != "log_record" or ctx.tenant_id is None:
         return
     type_key = tool_input.get("type_key")
@@ -80,18 +128,22 @@ def _dry_validate(name: str, tool_input: dict[str, Any], ctx: ToolContext) -> No
         raise ValueError(f"no existe el tipo de registro {type_key!r} en este negocio (usa list_record_types).")
     if type_def.get("status") != "active":
         raise ValueError(f"el tipo de registro {type_def.get('name', type_key)!r} está archivado.")
-    record_schema.coerce_values(type_def, tool_input.get("values") or {}, tool_input.get("occurred_at"))
+    record_schema.coerce_values(
+        type_def, tool_input.get("values") or {}, tool_input.get("occurred_at"), (ctx.tenant or {}).get("timezone")
+    )
 
 
 def validate_actions(actions: Any, ctx: ToolContext) -> list[dict[str, Any]]:
     """Devuelve las acciones normalizadas o lanza ValueError con un mensaje
     para el modelo. El permiso real se vuelve a comprobar al ejecutar (cada
     handler llama require_role/require_tenant)."""
+    actions = parse_actions(actions)
     if not isinstance(actions, list) or not actions:
         raise ValueError("'actions' debe ser una lista con al menos una acción.")
     if len(actions) > MAX_ACTIONS:
         raise ValueError(f"Máximo {MAX_ACTIONS} acciones por plan; divídelo en dos.")
     clean: list[dict[str, Any]] = []
+    rule_texts = {r.get("id", ""): r.get("text", "") for r in (ctx.tenant or {}).get("businessRules") or []}
     # Si el mismo plan define un tipo, el tipo aún no existe al proponer: no se pre-valida contra él.
     defines_type = any(isinstance(a, dict) and a.get("tool") == "define_record_type" for a in actions)
     for i, action in enumerate(actions, 1):
@@ -111,8 +163,11 @@ def validate_actions(actions: Any, ctx: ToolContext) -> list[dict[str, Any]]:
         missing = [k for k in spec.input_schema.get("required", []) if k not in tool_input]
         if missing:
             raise ValueError(f"Acción {i} ({name}): faltan campos obligatorios: {', '.join(missing)}.")
+        tool_input = dict(tool_input)
         try:
-            if not defines_type:
+            if name.endswith("_business_rule"):
+                _simulate_rules(name, tool_input, rule_texts)
+            elif name == "drive_save_chat_photo" or not defines_type:
                 _dry_validate(name, tool_input, ctx)
         except ValueError as exc:
             raise ValueError(f"Acción {i} ({name}): {exc}") from exc

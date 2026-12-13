@@ -16,9 +16,11 @@ them denormalized as `amount`/`groupKey` so report queries stay static
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any, Optional
 
+from george import dates
 from george.util import utc_now_iso
 
 FIELD_TYPES = ("text", "number", "date", "boolean", "choice")
@@ -143,10 +145,31 @@ def validate_type_definition(input_: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def derive_period(occurred_at: str) -> str:
-    """YYYY-MM out of an ISO-8601 timestamp, same convention as finance.period."""
-    dt = datetime.fromisoformat(occurred_at.replace("Z", "+00:00"))
-    return f"{dt.year:04d}-{dt.month:02d}"
+def derive_period(occurred_at: str, tz_name: Optional[str] = None) -> str:
+    """YYYY-MM in the business's timezone, same convention as finance.period."""
+    return dates.local_day(occurred_at, tz_name)[:7]
+
+
+# What the model writes when it has no value for a field.
+_BLANK = ("", "-", "—", "n/a")
+
+
+def _is_blank(raw: Any) -> bool:
+    return raw is None or (isinstance(raw, str) and raw.strip().lower() in _BLANK)
+
+
+def _fold(text: str) -> str:
+    """Case/accent-insensitive key, to match a choice as written by a person."""
+    decomposed = unicodedata.normalize("NFKD", text.strip().casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def match_choice(raw: Any, choices: list[str]) -> Optional[str]:
+    if raw in choices:
+        return raw
+    if not isinstance(raw, str):
+        return None
+    return next((c for c in choices if _fold(c) == _fold(raw)), None)
 
 
 PERIOD_GROUP = "period"
@@ -257,7 +280,10 @@ def validate_query(
 
 
 def coerce_values(
-    type_def: dict[str, Any], values_in: dict[str, Any], occurred_at_in: Optional[str] = None
+    type_def: dict[str, Any],
+    values_in: dict[str, Any],
+    occurred_at_in: Optional[str] = None,
+    tz_name: Optional[str] = None,
 ) -> tuple[dict[str, Any], float, str, str, str]:
     """Validates `values_in` against `type_def['fields']` and derives the
     denormalized (amount, groupKey) plus (occurredAt, period). Raises
@@ -276,7 +302,7 @@ def coerce_values(
 
     values: dict[str, Any] = {}
     for key, field in fields_by_key.items():
-        if key not in values_in:
+        if key not in values_in or _is_blank(values_in[key]):
             if field["required"]:
                 raise ValueError(f"Falta el campo obligatorio {key!r} ({field['label']}).")
             continue
@@ -291,29 +317,31 @@ def coerce_values(
                 raise ValueError(f"El campo {key!r} debe ser verdadero/falso (recibido {raw!r}).")
             values[key] = raw
         elif field["type"] == "choice":
-            if raw not in (field["choices"] or []):
+            choice = match_choice(raw, field["choices"] or [])
+            if choice is None:
                 raise ValueError(f"El campo {key!r} debe ser uno de: {', '.join(field['choices'] or [])} (recibido {raw!r}).")
-            values[key] = raw
+            values[key] = choice
         elif field["type"] == "date":
             try:
-                datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
             except ValueError:
                 raise ValueError(f"El campo {key!r} debe ser una fecha ISO-8601 (recibido {raw!r}).") from None
-            values[key] = raw
+            # Owner dates are compared by calendar day (SUBSTRING), so a timestamp in
+            # another zone is stored in the business's own.
+            values[key] = dates.to_local_iso(str(raw), tz_name) if parsed.tzinfo else raw
         else:  # text
             values[key] = str(raw)
 
     if occurred_at_in:
         try:
-            datetime.fromisoformat(occurred_at_in.replace("Z", "+00:00"))
+            occurred_at = dates.to_utc_iso(occurred_at_in, tz_name)
         except ValueError:
             raise ValueError(f"occurred_at debe ser una fecha ISO-8601 (recibido {occurred_at_in!r}).") from None
-        occurred_at = occurred_at_in
     else:
         occurred_at = utc_now_iso()
 
     amount = float(values[type_def["measureField"]])
     group_key = str(values[type_def["groupField"]]) if type_def.get("groupField") else _TOTAL_GROUP_KEY
-    period = derive_period(occurred_at)
+    period = derive_period(occurred_at, tz_name)
 
     return values, amount, group_key, occurred_at, period

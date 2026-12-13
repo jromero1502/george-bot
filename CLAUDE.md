@@ -460,6 +460,41 @@ tests/            pytest — scheduling y gating de tools/tenant, sin dependenci
   adueñarse de uno vencido, TTL 5 min) y no un blob lease: evita una dependencia nueva y no necesita infra. Espera hasta
   150 s y si no, `LockBusy` -> el mensaje reintenta por la cola (cuenta hacia `maxDequeueCount`).
 
+## Revisión de una semana de uso (2026-12) — lo que cambió y por qué
+
+Donde contradiga notas anteriores de este archivo, vale esto.
+
+- **Fechas (`dates.py`).** `occurredAt` se guarda SIEMPRE en UTC con `Z`; `since`/`until` del modelo (día local,
+  con offset o naive = hora local) se convierten a UTC antes de comparar (`records.date_bounds`; `until` incluye
+  el día entero). Antes se comparaban strings con offsets distintos: lo registrado después de las 19:00 no salía
+  en el día y se volvía a cargar (duplicados). `period` es el mes local y las tools devuelven `occurredAt` en
+  hora local. Los registros viejos se normalizan con `scripts/audit_records.py --apply` (solo fechas; lista los
+  posibles duplicados pero nunca borra). El prompt recibe la fecha en español con los 7 días anteriores
+  (`dates.now_block`), también en recordatorios y reportes, que antes no sabían qué día era.
+- **Opciones y errores.** El prompt lista campos obligatorios y opciones de cada tipo; `tool_log` ya no corta los
+  errores a 100 caracteres (cortaba justo la última opción y George decía que no existía). `choice` ignora
+  mayúsculas y tildes; `""`/`-`/`n/a` = campo vacío; `propose_actions` acepta las acciones como texto JSON
+  (`plan.parse_actions`, que también usa el bloqueo de contenido no confiable) y rechaza al proponer las reglas
+  que no caben.
+- **Confirmación por código (`affirmation.py`).** Si el mensaje es solo un "sí" y lo último del chat es un
+  `propose_actions` exitoso, `function_app._try_fast_confirm` confirma sin llamar al modelo.
+- **Verificación de respuestas.** El reintento con `_VERIFY_NUDGE` solo se dispara ante una afirmación de haber
+  escrito (`_CLAIM_RE`) o de estar ejecutando (`_EXECUTION_CLAIM_RE` sin `confirm_pending`). Si el reintento no
+  llama tools, la respuesta la decide el código: la original + "no guardé nada", o "no ejecuté nada". Nunca se
+  envía lo que el modelo contestó al nudge. Queda en `conversations.llm.verification`.
+- **Historial.** `HISTORY_TURNS` cuenta turnos del usuario; los recordatorios no gastan cupo (se incluyen los 3
+  últimos, marcados como automáticos) y cada mensaje del usuario lleva `[Enviado: día dd/mm hh:mm]`.
+- **`period_summary`** calcula en código totales por día sobre todos los registros (sin el tope de 25);
+  `search_records` acepta `limit` hasta 100.
+- **Perfil (`set_business_profile`, `tenants.profile`)** para datos y objetivos, así las 20 reglas quedan para
+  comportamiento. Solo owner y bajo el mismo bloqueo tras leer correo/archivos.
+- **`drive_save_chat_photo`** sube a Drive una foto recibida en el chat; cuál foto es se fija al proponer y el
+  `file_id` sale de Telegram, nunca del modelo.
+- **Recordatorios.** `skip_if_logged` no envía si hoy ya hay un registro que cumpla (si la comprobación falla, se
+  envía). Los reportes reciben el texto del anterior para no repetir pendientes. `create_tenant` admite
+  `seed_reminders=false`.
+- **Costo.** `costUsd` incluye tokens de caché (lectura 0,1x, escritura 1,25x del precio de entrada).
+
 ## Decisiones que no son obvias leyendo el código
 
 - **`main.bicep` es subscription-scope y crea el resource group él mismo** (recurso

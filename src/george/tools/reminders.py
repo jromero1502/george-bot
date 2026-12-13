@@ -7,7 +7,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from george import scheduling
+from george import reminder_rules, scheduling
+from george.repositories import records as records_repo
 from george.repositories import reminders as reminders_repo
 from george.tools.common import ToolContext, ToolError, ToolSpec, require_role, require_tenant
 
@@ -24,6 +25,7 @@ def _slim(reminder: dict[str, Any]) -> dict[str, Any]:
         "status": reminder.get("status"),
         "nextRunAt": reminder.get("nextRunAt"),
         "lastRunAt": reminder.get("lastRunAt"),
+        "skipIfLogged": reminder.get("skipIfLogged") or None,
     }
 
 
@@ -61,6 +63,15 @@ def _upsert_reminder(input_: dict[str, Any], ctx: ToolContext) -> str:
     if target["type"] == "chat" and not target["chatId"]:
         raise ToolError("target.chat_id es obligatorio cuando target.type es 'chat'.")
 
+    skip_if_logged = None  # None = keep whatever the reminder already had
+    if "skip_if_logged" in input_:
+        condition = input_["skip_if_logged"] or {}
+        try:
+            type_def = records_repo.get_record_type(tenant_id, condition.get("type_key")) if condition else None
+            skip_if_logged = reminder_rules.normalize(condition, type_def)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
     try:
         reminder = reminders_repo.upsert_reminder(
             tenant_id,
@@ -73,6 +84,7 @@ def _upsert_reminder(input_: dict[str, Any], ctx: ToolContext) -> str:
             target=target,
             status=input_.get("status") or "active",
             nextRunAt=next_run_at,
+            skipIfLogged=skip_if_logged,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
@@ -144,6 +156,18 @@ TOOLS = [
                     "additionalProperties": False,
                 },
                 "status": {"type": "string", "enum": ["active", "paused"]},
+                "skip_if_logged": {
+                    "type": "object",
+                    "description": (
+                        "No enviar si HOY ya hay un registro que cumpla esto (ej. no preguntar por el desayuno ya "
+                        "registrado): {type_key, filters:[{field:'comida', value:'desayuno'}]}. {} quita la condición."
+                    ),
+                    "properties": {
+                        "type_key": {"type": "string"},
+                        "filters": {"type": "array", "items": {"type": "object"}},
+                    },
+                    "additionalProperties": False,
+                },
             },
             "required": ["name", "kind", "body", "schedule", "target"],
             "additionalProperties": False,

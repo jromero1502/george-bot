@@ -96,6 +96,20 @@ MODEL_PRICES_USD_PER_MTOK: dict[str, tuple[float, float]] = {
 _FALLBACK_PRICES = MODEL_PRICES_USD_PER_MTOK["claude-haiku-5-5"]
 
 
-def estimate_cost_usd(input_tokens: int, output_tokens: int, model: str | None = None) -> float:
+# Prompt caching, relative to the input price (5-minute cache).
+_CACHE_READ_FACTOR = 0.1
+_CACHE_WRITE_FACTOR = 1.25
+
+
+def estimate_cost_usd(
+    input_tokens: int,
+    output_tokens: int,
+    model: str | None = None,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> float:
+    """`input_tokens` is what the API reports: it EXCLUDES cached tokens, which
+    come in their own two counters."""
     input_price, output_price = MODEL_PRICES_USD_PER_MTOK.get(model or settings.anthropic_model, _FALLBACK_PRICES)
-    return (input_tokens / 1_000_000) * input_price + (output_tokens / 1_000_000) * output_price
+    billed_input = input_tokens + cache_read_tokens * _CACHE_READ_FACTOR + cache_write_tokens * _CACHE_WRITE_FACTOR
+    return (billed_input / 1_000_000) * input_price + (output_tokens / 1_000_000) * output_price

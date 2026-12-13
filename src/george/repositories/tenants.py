@@ -80,17 +80,17 @@ def create_tenant(
     return _container().create_item(doc)
 
 
-def update_business_rules(tenant_id: str, mutate: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Read-modify-write of `businessRules` guarded by the document's ETag, so two
-    owners editing at once can't silently drop each other's change. `mutate`
-    gets the current list and returns the new one (it may raise ValueError to
-    abort). Retries once on a lost race."""
+def _update_field(tenant_id: str, name: str, empty: Callable[[], Any], mutate: Callable[[Any], Any]) -> Any:
+    """Read-modify-write of one tenant field guarded by the document's ETag, so two
+    owners editing at once can't silently drop each other's change. `mutate` gets
+    the current value and returns the new one (it may raise ValueError to abort).
+    Retries once on a lost race."""
     for attempt in (0, 1):
         tenant = get_tenant(tenant_id)
         if tenant is None:
             raise LookupError(f"Tenant {tenant_id} no existe.")
-        rules = mutate(list(tenant.get("businessRules") or []))
-        tenant["businessRules"] = rules
+        value = mutate(tenant.get(name) or empty())
+        tenant[name] = value
         tenant["updatedAt"] = utc_now_iso()
         try:
             _container().replace_item(
@@ -99,8 +99,16 @@ def update_business_rules(tenant_id: str, mutate: Callable[[list[dict[str, Any]]
                 etag=tenant.get("_etag"),
                 match_condition=MatchConditions.IfNotModified,
             )
-            return rules
+            return value
         except exceptions.CosmosAccessConditionFailedError:
             if attempt == 1:
                 raise
-    return []  # unreachable
+    return empty()  # unreachable
+
+
+def update_business_rules(tenant_id: str, mutate: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    return _update_field(tenant_id, "businessRules", list, lambda rules: mutate(list(rules)))
+
+
+def update_profile(tenant_id: str, mutate: Callable[[dict[str, str]], dict[str, str]]) -> dict[str, str]:
+    return _update_field(tenant_id, "profile", dict, lambda current: mutate(dict(current)))

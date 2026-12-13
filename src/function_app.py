@@ -6,6 +6,7 @@ reminders and enqueues them -> reminder_worker (queue) sends them.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from datetime import datetime
@@ -13,7 +14,7 @@ from typing import Any, List, Optional
 
 import azure.functions as func
 
-from george import context, message_context, plan, progress, telegram
+from george import affirmation, context, dates, message_context, plan, progress, reminder_rules, telegram
 from george.agent import AgentResult, generate_reminder_message, generate_report_message, run_agent
 from george.config import estimate_cost_usd, settings
 from george.document_intelligence import extract_text as extract_image_text
@@ -25,7 +26,7 @@ from george.repositories import reminders as reminders_repo
 from george.repositories import tenants as tenants_repo
 from george.repositories.cosmos import get_database
 from george.scheduling import next_state_after_fire
-from george.tool_log import format_tool_log
+from george.tool_log import TOOL_LOG_PREFIX, format_tool_log
 from george.tools.common import ToolContext
 from george.util import new_id, utc_now, utc_now_iso
 
@@ -132,28 +133,85 @@ def _as_speaker(user_name: Optional[str], text: str) -> str:
     return f"[{user_name or 'alguien'}]: {text}"
 
 
-def _history_to_messages(history_docs: list[dict[str, Any]], group: bool = False) -> list[dict[str, Any]]:
-    """Turns stored `conversations` docs (inbound turns only) into an
-    alternating user/assistant message list for the Anthropic API. In a group
-    several people share the history, so each user turn is tagged with who said
-    it (see process_update) — otherwise George can't tell them apart."""
+_MAX_REMINDER_CHARS = 1200
+
+
+def _stamp(ts: Optional[str], tz_name: Optional[str]) -> Optional[str]:
+    """'lun 07/12 09:57' in the business's timezone, or None (no tz, no/bad ts)."""
+    if not ts or not tz_name:
+        return None
+    try:
+        return dates.short_stamp(dates.parse(ts).astimezone(dates.zone(tz_name)))
+    except ValueError:
+        return None
+
+
+def _append(messages: list[dict[str, Any]], role: str, content: str) -> None:
+    """The API wants alternating turns: a reminder and the reply before it are merged."""
+    if messages and messages[-1]["role"] == role:
+        messages[-1] = {"role": role, "content": messages[-1]["content"] + "\n\n" + content}
+        return
+    if not messages and role == "assistant":
+        messages.append({"role": "user", "content": "(inicio del historial disponible)"})
+    messages.append({"role": role, "content": content})
+
+
+def _history_to_messages(
+    history_docs: list[dict[str, Any]], group: bool = False, tz_name: Optional[str] = None
+) -> list[dict[str, Any]]:
+    """Turns stored `conversations` docs into the alternating user/assistant
+    message list for the Anthropic API. In a group several people share the
+    history, so each user turn is tagged with who said it (see process_update).
+    With `tz_name`, user turns carry when they were sent, so George can tell
+    yesterday's messages from today's. Scheduled messages George sent are
+    included (marked as automatic): the user often answers them."""
     messages: list[dict[str, Any]] = []
     for doc in history_docs:
+        assistant_text = (doc.get("output") or {}).get("text")
+        stamp = _stamp(doc.get("ts"), tz_name)
         if doc.get("direction") == "outbound":
+            if assistant_text:
+                when = f" el {stamp}" if stamp else ""
+                _append(
+                    messages,
+                    "assistant",
+                    f"{assistant_text[:_MAX_REMINDER_CHARS]}\n\n{TOOL_LOG_PREFIX}: mensaje automático programado, "
+                    f"enviado{when}.]",
+                )
             continue
         user_text = (doc.get("input") or {}).get("transcript") or (doc.get("input") or {}).get("text")
-        assistant_text = (doc.get("output") or {}).get("text")
         if user_text:
             # A reply/forward keeps its context in later turns too: a bare "sí" is
             # meaningless in the history without the message it answered.
             user_text = message_context.with_context(user_text, (doc.get("input") or {}).get("context"))
-            messages.append({"role": "user", "content": _as_speaker(doc.get("userName"), user_text) if group else user_text})
+            if group:
+                user_text = _as_speaker(doc.get("userName"), user_text)
+            _append(messages, "user", f"[Enviado: {stamp}] {user_text}" if stamp else user_text)
         if assistant_text:
             # What the tools REALLY did in this turn — see tool_log.py for why the
             # plain reply text isn't enough for the model to go on.
-            tool_log = format_tool_log(doc.get("toolCalls"), assistant_text)
-            messages.append({"role": "assistant", "content": assistant_text + tool_log})
+            _append(messages, "assistant", assistant_text + format_tool_log(doc.get("toolCalls"), assistant_text))
     return messages
+
+
+def _try_fast_confirm(
+    ctx: ToolContext, chat_id: str, user_text: str, reference: Optional[str], history_docs: list[dict[str, Any]]
+) -> bool:
+    """A bare "sí" right after George proposed a plan confirms it in code, without
+    the model (which sometimes answered "lo ejecuto" without calling the tool).
+    Only when that proposal is the very last thing in the chat: after a reminder,
+    another question or a reply-to, the "sí" may be about something else."""
+    if reference or not affirmation.is_affirmation(user_text) or not history_docs:
+        return False
+    last = history_docs[-1]
+    if last.get("direction") != "inbound" or not any(
+        c.get("name") == "propose_actions" and c.get("ok") for c in last.get("toolCalls") or []
+    ):
+        return False
+    pending = plans_repo.get_pending_plan(chat_id)
+    if pending is None or pending.get("tenantId") != ctx.tenant_id or pending.get("role") != ctx.role:
+        return False
+    return plans_repo.transition(pending, "confirmed") is not None
 
 
 @app.queue_trigger(arg_name="msg", queue_name=settings.queue_incoming, connection="AzureWebJobsStorage")
@@ -195,6 +253,18 @@ def _reference_context(chat_id: str, message: dict[str, Any], ctx: ToolContext) 
             logger.exception("process_update: could not look up replied-to message %s in chat %s", replied.get("message_id"), chat_id)
     tz_name = (ctx.tenant or {}).get("timezone") or settings.default_timezone
     return message_context.reference_context(message, tz_name, looked_up)
+
+
+def _cost(result: AgentResult) -> float:
+    return round(
+        estimate_cost_usd(
+            result.input_tokens,
+            result.output_tokens,
+            cache_read_tokens=result.cache_read_tokens,
+            cache_write_tokens=result.cache_write_tokens,
+        ),
+        6,
+    )
 
 
 def _lock_key(tenant_id: Optional[str], chat_id: str) -> str:
@@ -326,17 +396,33 @@ def _process_update_body(
 
     history_docs = conversations_repo.get_recent(chat_id, settings.history_turns)
     in_group = telegram.is_group_chat(chat_id)
-    history_messages = _history_to_messages(history_docs, group=in_group)
+    tz_name = (ctx.tenant or {}).get("timezone") or settings.default_timezone
+    history_messages = _history_to_messages(history_docs, group=in_group, tz_name=tz_name)
 
-    # input_record above keeps the raw text; only what the model sees is tagged
-    # (speaker in groups) and prefixed (what this message replies to / forwards).
-    model_text = message_context.with_context(user_text, reference)
-    result = run_agent(
-        ctx,
-        history_messages,
-        _as_speaker(user_name, model_text) if in_group else model_text,
-        on_tools=status.on_tools,
-    )
+    if "photo" in message:
+        photo_ref = {"message_id": message.get("message_id"), "file_id": message["photo"][-1].get("file_id")}
+        ctx = dataclasses.replace(ctx, photo=photo_ref)
+
+    fast_confirmed = _try_fast_confirm(ctx, chat_id, user_text, reference, history_docs)
+    if fast_confirmed:
+        result = AgentResult(
+            reply_text="Listo, lo ejecuto.",
+            turns=0,
+            input_tokens=0,
+            output_tokens=0,
+            stop_reason="fast_confirm",
+            tool_calls=[{"name": "confirm_pending", "input": {}, "ok": True, "resultSummary": "por código"}],
+            tenant_id=ctx.tenant_id,
+            role=ctx.role,
+        )
+    else:
+        # input_record above keeps the raw text; only what the model sees is tagged
+        # (when, speaker in groups) and prefixed (what this message replies to / forwards).
+        model_text = message_context.with_context(user_text, reference)
+        if in_group:
+            model_text = _as_speaker(user_name, model_text)
+        stamp = _stamp(utc_now_iso(), tz_name)
+        result = run_agent(ctx, history_messages, f"[Enviado: {stamp}] {model_text}", on_tools=status.on_tools)
 
     telegram.send_message(chat_id, result.reply_text, reply_to_message_id=message.get("message_id"))
 
@@ -363,12 +449,13 @@ def _process_update_body(
             "model": settings.anthropic_model,
             "inputTokens": result.input_tokens,
             "outputTokens": result.output_tokens,
-            "cacheReadTokens": 0,
-            "cacheCreationTokens": 0,
+            "cacheReadTokens": result.cache_read_tokens,
+            "cacheCreationTokens": result.cache_write_tokens,
             "turns": result.turns,
             "stopReason": result.stop_reason,
             "latencyMs": round(result.latency_ms, 1),
-            "costUsd": round(estimate_cost_usd(result.input_tokens, result.output_tokens), 6),
+            "costUsd": _cost(result),
+            "verification": result.verification,
         },
         stt=stt_record,
         ocr=ocr_record,
@@ -481,6 +568,7 @@ def _run_reminder_scan(out: func.Out) -> int:
                     "kind": reminder.get("kind"),
                     "body": reminder.get("body"),
                     "target": reminder.get("target"),
+                    "skipIfLogged": reminder.get("skipIfLogged"),
                     "scheduledFor": now_iso,
                 }
             )
@@ -539,6 +627,16 @@ def reminder_worker(msg: func.QueueMessage) -> None:
         reminders_repo.record_run_result(reminder_id, ok=False)
         return
 
+    condition = payload.get("skipIfLogged")
+    if condition and payload.get("tenantId"):
+        try:
+            tenant = tenants_repo.get_tenant(payload["tenantId"])
+            if reminder_rules.already_logged(payload["tenantId"], condition, tenant, utc_now_iso()):
+                logger.info("reminder_worker: %s skipped, already logged today", reminder_id)
+                return
+        except Exception:  # noqa: BLE001 - if the check fails, better to remind
+            logger.exception("reminder_worker: could not check skipIfLogged for %s", reminder_id)
+
     body = payload.get("body", "")
     report_result: Optional[AgentResult] = None
     if payload.get("kind") == "prompt":
@@ -557,7 +655,12 @@ def reminder_worker(msg: func.QueueMessage) -> None:
             tenant_id=payload.get("tenantId"),
             tenant=tenant,
         )
-        report_result = generate_report_message(body, report_ctx)
+        try:
+            previous = conversations_repo.last_reminder_text(chat_ids[0], reminder_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("reminder_worker: could not read the previous report %s", reminder_id)
+            previous = None
+        report_result = generate_report_message(body, report_ctx, previous=previous)
         text = report_result.reply_text
     else:
         text = body
@@ -582,12 +685,12 @@ def reminder_worker(msg: func.QueueMessage) -> None:
                     "model": settings.anthropic_model,
                     "inputTokens": report_result.input_tokens,
                     "outputTokens": report_result.output_tokens,
-                    "cacheReadTokens": 0,
-                    "cacheCreationTokens": 0,
+                    "cacheReadTokens": report_result.cache_read_tokens,
+                    "cacheCreationTokens": report_result.cache_write_tokens,
                     "turns": report_result.turns,
                     "stopReason": report_result.stop_reason,
                     "latencyMs": round(report_result.latency_ms, 1),
-                    "costUsd": round(estimate_cost_usd(report_result.input_tokens, report_result.output_tokens), 6),
+                    "costUsd": _cost(report_result),
                 }
                 conversation_fields["toolCalls"] = report_result.tool_calls
             conversations_repo.create_conversation(chat_id, **conversation_fields)

@@ -12,6 +12,7 @@ import httpx
 
 from george import export_files, record_schema, telegram
 from george.repositories import records as records_repo
+from george.tools import records as records_tools
 from george.tools.common import ToolContext, ToolError, ToolSpec, require_role, require_tenant
 from george.util import utc_now_iso
 
@@ -76,12 +77,13 @@ def _export_records(input_: dict[str, Any], ctx: ToolContext) -> str:
         MAX_ROWS,
         client_id=input_.get("client_id"),
         period=input_.get("period"),
-        since=input_.get("since"),
-        until=input_.get("until"),
+        **records_tools.date_bounds(input_, ctx),
         value_filters=value_filters,
     )
     if not rows:
         return json.dumps({"sent": False, "rows": 0, "motivo": "Ningún registro coincide con ese filtro."}, ensure_ascii=False)
+    # "Fecha de registro" in the file is the business's local day, not UTC.
+    rows = [{**r, "occurredAt": records_tools._local(r.get("occurredAt"), ctx)} for r in rows]
     rows = export_files.sort_rows(type_def, rows)
 
     if fmt == "csv":
@@ -119,7 +121,7 @@ TOOLS = [
         description=(
             "Genera un archivo Excel (xlsx, por defecto) o CSV con TODOS los registros de un tipo que cumplan los "
             "filtros y se lo envía al usuario a este chat. Úsalo cuando pida un reporte completo, 'mándame el "
-            "Excel/CSV', 'todo el detalle', o cuando haya más de ~25 registros: search_records solo lista 25. El "
+            "Excel/CSV', 'todo el detalle', o cuando haya muchos registros: search_records lista 25 por defecto. El "
             "archivo no pasa por ti: solo recibes cuántos registros y el total, así que no inventes su contenido. "
             "El xlsx trae la hoja 'Detalle' (una fila por registro) y 'Resumen' (total y conteo; con summary_by, "
             "una tabla por cada campo indicado, ej. lugar y categoría; los campos de fecha se agrupan por mes). "
@@ -138,8 +140,8 @@ TOOLS = [
                 },
                 "client_id": {"type": "string"},
                 "period": {"type": "string", "description": "YYYY-MM de la fecha en que se REGISTRO (sistema), no de una fecha del negocio: para esas usa filters"},
-                "since": {"type": "string", "description": "ISO 8601"},
-                "until": {"type": "string", "description": "ISO 8601"},
+                "since": {"type": "string", "description": "Fecha (dia local) o fecha-hora ISO 8601"},
+                "until": {"type": "string", "description": "Fecha (dia local, incluido entero) o fecha-hora ISO 8601"},
             },
             "required": ["type_key"],
             "additionalProperties": False,

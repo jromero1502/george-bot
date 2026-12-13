@@ -30,7 +30,7 @@ FALLBACK_DEFAULT_REMINDER_TEMPLATES: list[dict[str, Any]] = [
     {
         "name": "Cierre del dia",
         "kind": "prompt",
-        "body": "Pregunta como estuvo el dia y si quedo algo pendiente por registrar (cobros, novedades, etc.).",
+        "body": "Pregunta como estuvo el dia y si quedo algo pendiente por registrar, segun a que se dedica este negocio.",
         "schedule": {"type": "cron", "cron": "0 20 * * *"},
         "target": {"type": "role", "role": "owner"},
     },
